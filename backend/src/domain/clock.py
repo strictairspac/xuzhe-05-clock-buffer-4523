@@ -75,3 +75,14 @@ class Clock:
             {"slot": index, "frame": asdict(frame) if frame else None}
             for index, frame in enumerate(self.frames)
         ]
+
+    def capture(self) -> dict:
+        """Clock hand and every resident frame, enough to rebuild the buffer."""
+        return {"hand": self.hand, "frames": [asdict(frame) if frame else None for frame in self.frames]}
+
+    @classmethod
+    def restore(cls, saved: dict, store: SliceStore) -> "Clock":
+        clock = cls(len(saved["frames"]), store)
+        clock.hand = saved["hand"]
+        clock.frames = [Frame(**frame) if frame else None for frame in saved["frames"]]
+        return clock

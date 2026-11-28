@@ -37,3 +37,14 @@ class SliceStore:
             "writes": sum(entry["operation"] == "write" for entry in self.io),
             "cost_ms": sum(entry["cost_ms"] for entry in self.io),
         }
+
+    def capture(self) -> dict:
+        """Durable state needed to resume after a crash."""
+        return {"durable": dict(self.durable), "io": [dict(entry) for entry in self.io]}
+
+    @classmethod
+    def restore(cls, pages: list[Page], saved: dict) -> "SliceStore":
+        store = cls(pages)
+        store.durable = dict(saved["durable"])
+        store.io = [dict(entry) for entry in saved["io"]]
+        return store

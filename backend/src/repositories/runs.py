@@ -3,8 +3,9 @@ from sqlalchemy import and_, or_, select
 from src.constants import Action, LEASE_MS, MAX_ATTEMPTS, Status
 from src.database import engine
 from src.encoding import checksum, new_id, now_ms
-from src.models import inputs, results, runs
+from src.models import checkpoints, inputs, results, runs
 from src.repositories.audit import record
+from src.repositories.progress import clear_checkpoint, load_checkpoint, reassign_checkpoint
 
 
 public = [column for column in runs.c if column.name not in {"claim", "lease_at_ms"}]
@@ -37,14 +38,21 @@ def claim_next():
                 status=Status.FAILED, finished_at_ms=now, claim=None, lease_at_ms=None,
                 error="Execution lease expired repeatedly",
             ))
+            clear_checkpoint(connection, row["id"])
             record(connection, row["actor"], Action.COMPLETE, row["id"])
             return None
         claim = new_id()
         connection.execute(runs.update().where(runs.c.id == row["id"]).values(
             status=Status.RUNNING, attempts=row["attempts"] + 1, claim=claim, lease_at_ms=now + LEASE_MS,
         ))
+        # Fence any process still holding the previous claim before the new
+        # attempt writes its first checkpoint.
+        reassign_checkpoint(connection, row["id"], claim)
         payload = connection.execute(select(inputs.c.payload).where(inputs.c.id == row["input_id"])).scalar_one()
-        return row["id"], claim, row["actor"], payload
+        # Read inside the same transaction so the resumed attempt sees the
+        # progress that was committed under the previous (now superseded) claim.
+        saved = load_checkpoint(connection, row["id"])
+        return row["id"], claim, row["actor"], payload, saved
 
 
 def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bool:
@@ -61,20 +69,33 @@ def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bo
             connection.execute(results.insert().values(
                 run_id=run_id, checksum=checksum(evidence), evidence=evidence,
             ))
+        clear_checkpoint(connection, run_id)
         record(connection, actor, Action.COMPLETE, run_id)
         return True
 
 
+def _with_progress(row) -> dict:
+    item = dict(row)
+    saved = item.pop("checkpoint", None)
+    item["progress_step"] = saved["last_index"] if saved else 0
+    return item
+
+
 def get_run(run_id: str):
-    query = select(*public, results.c.evidence, results.c.checksum).select_from(
+    query = select(*public, results.c.evidence, results.c.checksum,
+                   checkpoints.c.progress.label("checkpoint")).select_from(
         runs.outerjoin(results, runs.c.id == results.c.run_id)
+        .outerjoin(checkpoints, runs.c.id == checkpoints.c.run_id)
     ).where(runs.c.id == run_id)
     with engine.connect() as connection:
         row = connection.execute(query).mappings().first()
-        return dict(row) if row else None
+        return _with_progress(row) if row else None
 
 
 def list_runs(limit: int, offset: int):
-    results_query = select(*public).order_by(runs.c.created_at_ms.desc(), runs.c.id.desc())
+    query = select(*public, checkpoints.c.progress.label("checkpoint")).select_from(
+        runs.outerjoin(checkpoints, runs.c.id == checkpoints.c.run_id)
+    ).order_by(runs.c.created_at_ms.desc(), runs.c.id.desc())
     with engine.connect() as connection:
-        return [dict(row) for row in connection.execute(results_query.limit(limit).offset(offset)).mappings()]
+        rows = connection.execute(query.limit(limit).offset(offset)).mappings()
+        return [_with_progress(row) for row in rows]

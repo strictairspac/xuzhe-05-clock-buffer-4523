@@ -40,6 +40,13 @@ results = Table(
     Column("checksum", String(64), nullable=False),
     Column("evidence", JSON, nullable=False),
 )
+checkpoints = Table(
+    "run_checkpoints", metadata,
+    Column("run_id", String(36), ForeignKey("runs.id"), primary_key=True),
+    Column("claim", String(36), nullable=False),
+    Column("progress", JSON, nullable=False),
+    Column("updated_at_ms", BigInteger, nullable=False),
+)
 audits = Table(
     "audit_events", metadata,
     Column("id", String(36), primary_key=True),

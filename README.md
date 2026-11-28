@@ -17,6 +17,15 @@
 
 回放使用内存中的受控页池和模拟磁盘，耗时来自输入成本。真实 PostgreSQL 持久化班次输入与执行回执。
 
+## 断点续跑
+
+回放每处理完一个事件就把进度原子落盘到 `run_checkpoints`，断点内容包含已完成步数、已生成的逐步证据、CLOCK 时钟指针与各帧（版次、引用位、固定数、脏位）、模拟磁盘的持久化版次与全部已记账 I/O。
+
+- worker 租约到期后，新进程在同一领取事务内接管断点（把断点归属改为新 claim），从下一事件继续，不会整班重跑。
+- 已回写旧切片的写开销与已装入切片的读开销保留在断点 I/O 流水里，续跑不重复计费；尚未读入的新切片在首次访问时照常 miss 装入并补齐读开销。
+- 每次断点写入都带 claim 围栏：旧进程即使仍在运行，租约丢失后写入返回 False 并立即停工，不能再改动进度或终结任务。
+- 成功或彻底失败后删除断点。任务仅在 `succeeded` 后可导出交接单，导出的阻塞记录、版次与读写开销与一次跑完逐字节一致（同一校验和）。运行中的任务通过 `progress_step` 暴露已完成步数。
+
 ## 启动
 
 ```bash
@@ -148,9 +157,10 @@ API 网关 `http://127.0.0.1:18474`。直接后端端口为 `19474`，数据库�
 
 ## 目录与配置
 
-- `backend/src/domain/` 包含业务规格、输入、样本和机制实现。
-- `backend/src/routes/`、`services/`、`repositories/` 对应接口、执行和存取。
-- `backend/src/models.py` 定义用户、批次、任务、运行证据与审计表。
+- `backend/src/domain/` 包含业务规格、输入、样本和机制实现；`progress.py` 定义可续跑的断点结构。
+- `backend/src/routes/`、`services/`、`repositories/` 对应接口、执行和存取；`run_checkpoints` 表持久化回放断点。
+- `backend/src/models.py` 定义用户、批次、任务、运行证据、断点与审计表。
+- `backend/tests/` 为无外部依赖的 unittest 用例，在 `backend/` 下执行 `python -m unittest discover -s tests`，覆盖任意断点续跑等价、I/O 不重复计费、围栏与 worker 接管链路。
 - `backend/src/constants.py` 和 OpenAPI 定义角色与运行状态。任务状态依次为 queued、running、succeeded 或 failed。
 - `.env.example` 包含回环端口、数据库驱动、Redis 地址、JWT 与 seed 配置。
 - 开发时可以用 `docker compose up -d --build backend worker` 单独迭代 Python 服务。BI 或其他下游可读取导出的 JSON。
